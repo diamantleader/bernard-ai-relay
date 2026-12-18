@@ -60,4 +60,5 @@ export default {
     } catch (e) {
       return reply({ error: "Erreur de connexion à l'IA" }, 502, origin);
     }
+
   }
