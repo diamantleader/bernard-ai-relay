@@ -8,7 +8,7 @@ const SUPA_KEY = "sb_publishable_BsvWBH7IMGGi22KDmAbdWw_Y3T63uOl"; // clé publi
 const MAX_PROMPT = 6000;
 const MAX_TOKENS = 4000;
 const MODEL_A = "claude-haiku-5-5";
-const MODEL_B_DEFAULT = "gemini-3.7-flash"; // à vérifier dans Google AI Studio ; modifiable via GEMINI_MODEL
+const MODELS_B = ["gemini-3.8-flash"]; // essayé après GEMINI_MODEL si celui-ci échoue
 
 const SYSTEM = "Tu es l'assistant IA de la plateforme Bernard SaaS AI. Réponds en français, avec des mots simples. " +
   "Ne cite pas spontanément le nom de ton modèle ni de ton fournisseur. Ne prétends jamais être un humain.";
@@ -39,7 +39,7 @@ async function userIsValid(token) {
   }
 }
 
-async function askA(key, prompt) {
+async function askA(key, prompt, codes) {
   try {
     const r = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -49,29 +49,69 @@ async function askA(key, prompt) {
         messages: [{ role: "user", content: prompt }]
       })
     });
-    if (!r.ok) return "";
+    if (!r.ok) { codes.push("1-" + r.status); return ""; }
     const d = await r.json();
     return (d.content || []).filter(function (b) { return b.type === "text"; })
       .map(function (b) { return b.text; }).join("\n");
-  } catch (e) { return ""; }
+  } catch (e) { codes.push("1-net"); return ""; }
 }
 
-async function askB(key, model, prompt) {
+function collectText(node, out) {
+  if (!node) return;
+  if (typeof node === "string") return;
+  if (Array.isArray(node)) { node.forEach(function (n) { collectText(n, out); }); return; }
+  if (typeof node === "object") {
+    if (typeof node.text === "string") out.push(node.text);
+    Object.keys(node).forEach(function (k) {
+      if (k !== "text" && typeof node[k] === "object") collectText(node[k], out);
+    });
+  }
+}
+
+function readInteraction(d) {
+  if (d && typeof d.output_text === "string" && d.output_text) return d.output_text;
+  const out = [];
+  const steps = (d && d.steps) || [];
+  steps.forEach(function (s) {
+    if (s && s.type === "model_output") collectText(s, out);
+  });
+  return out.join("\n");
+}
+
+async function askB(key, model, prompt, codes) {
+  const headers = { "content-type": "application/json", "x-goog-api-key": key };
+  // 1) nouvelle interface (Interactions)
+  try {
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+      method: "POST", headers: headers,
+      body: JSON.stringify({
+        model: model, input: prompt, system_instruction: SYSTEM,
+        generation_config: { max_output_tokens: MAX_TOKENS }
+      })
+    });
+    if (r.ok) {
+      const t = readInteraction(await r.json());
+      if (t) return t;
+      codes.push("2-vide");
+    } else { codes.push("2-" + r.status); }
+  } catch (e) { codes.push("2-net"); }
+  // 2) ancienne interface (generateContent)
   try {
     const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      method: "POST", headers: headers,
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM }] },
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         generationConfig: { maxOutputTokens: MAX_TOKENS }
       })
     });
-    if (!r.ok) return "";
+    if (!r.ok) { codes.push("3-" + r.status); return ""; }
     const d = await r.json();
     const parts = (d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [];
-    return parts.map(function (p) { return p.text || ""; }).join("\n");
-  } catch (e) { return ""; }
+    const t = parts.map(function (p) { return p.text || ""; }).join("\n");
+    if (!t) codes.push("3-vide");
+    return t;
+  } catch (e) { codes.push("3-net"); return ""; }
 }
 
 export default {
@@ -104,10 +144,21 @@ export default {
     if (!prompt) return reply({ error: "Demande vide" }, 400, origin);
     if (prompt.length > MAX_PROMPT) return reply({ error: "Demande trop longue" }, 400, origin);
 
+    const codes = [];
     let text = "";
-    if (env.ANTHROPIC_API_KEY) text = await askA(env.ANTHROPIC_API_KEY, prompt);
-    if (!text && env.GEMINI_API_KEY) text = await askB(env.GEMINI_API_KEY, env.GEMINI_MODEL || MODEL_B_DEFAULT, prompt);
-    if (!text) return reply({ error: "L'IA est indisponible pour le moment" }, 502, origin);
+    if (env.ANTHROPIC_API_KEY) text = await askA(env.ANTHROPIC_API_KEY, prompt, codes);
+    if (!text && env.GEMINI_API_KEY) {
+      const models = [];
+      if (env.GEMINI_MODEL) models.push(env.GEMINI_MODEL);
+      MODELS_B.forEach(function (m) { if (models.indexOf(m) < 0) models.push(m); });
+      for (let i = 0; i < models.length && !text; i++) {
+        text = await askB(env.GEMINI_API_KEY, models[i], prompt, codes);
+      }
+    }
+    if (!text) {
+      const ref = codes.length ? " (réf. " + codes.join(" ") + ")" : "";
+      return reply({ error: "L'IA est indisponible pour le moment" + ref }, 502, origin);
+    }
     return reply({ text: text }, 200, origin);
   }
 };
