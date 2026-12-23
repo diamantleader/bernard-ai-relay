@@ -1,13 +1,17 @@
-// Relais Bernard SaaS AI : reçoit la demande du site, vérifie que l'utilisateur est connecté,
-// puis l'envoie à Claude. La clé secrète n'est PAS dans ce fichier : elle se règle dans Cloudflare
-// (Settings > Variables et secrets > ANTHROPIC_API_KEY).
+// Relais Bernard SaaS AI : vérifie que l'utilisateur est connecté, puis interroge l'IA.
+// Les clés secrètes ne sont PAS dans ce fichier : elles se règlent dans Cloudflare
+// (Paramètres > Variables et secrets) : ANTHROPIC_API_KEY et, en secours, GEMINI_API_KEY.
 
 const SITE = "https://diamantleader.github.io";
 const SUPA_URL = "https://hbvbqouxnkoqvmkzaymj.supabase.co";
 const SUPA_KEY = "sb_publishable_BsvWBH7IMGGi22KDmAbdWw_Y3T63uOl"; // clé publique, sans danger
-const MODEL = "claude-haiku-5-5";
 const MAX_PROMPT = 6000;
 const MAX_TOKENS = 4000;
+const MODEL_A = "claude-haiku-5-5";
+const MODEL_B_DEFAULT = "gemini-3.7-flash"; // à vérifier dans Google AI Studio ; modifiable via GEMINI_MODEL
+
+const SYSTEM = "Tu es l'assistant IA de la plateforme Bernard SaaS AI. Réponds en français, avec des mots simples. " +
+  "Ne cite pas spontanément le nom de ton modèle ni de ton fournisseur. Ne prétends jamais être un humain.";
 
 function cors(origin) {
   return {
@@ -35,6 +39,41 @@ async function userIsValid(token) {
   }
 }
 
+async function askA(key, prompt) {
+  try {
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: MODEL_A, max_tokens: MAX_TOKENS, system: SYSTEM,
+        messages: [{ role: "user", content: prompt }]
+      })
+    });
+    if (!r.ok) return "";
+    const d = await r.json();
+    return (d.content || []).filter(function (b) { return b.type === "text"; })
+      .map(function (b) { return b.text; }).join("\n");
+  } catch (e) { return ""; }
+}
+
+async function askB(key, model, prompt) {
+  try {
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM }] },
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { maxOutputTokens: MAX_TOKENS }
+      })
+    });
+    if (!r.ok) return "";
+    const d = await r.json();
+    const parts = (d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [];
+    return parts.map(function (p) { return p.text || ""; }).join("\n");
+  } catch (e) { return ""; }
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get("Origin") || "";
@@ -42,12 +81,8 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors(origin) });
     }
-    if (request.method !== "POST") {
-      return reply({ error: "Méthode non autorisée" }, 405, origin);
-    }
-    if (origin !== SITE) {
-      return reply({ error: "Accès refusé" }, 403, origin);
-    }
+    if (request.method !== "POST") return reply({ error: "Méthode non autorisée" }, 405, origin);
+    if (origin !== SITE) return reply({ error: "Accès refusé" }, 403, origin);
 
     const auth = request.headers.get("Authorization") || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -55,8 +90,8 @@ export default {
       return reply({ error: "Connexion requise" }, 401, origin);
     }
 
-    if (!env.ANTHROPIC_API_KEY) {
-      return reply({ error: "Clé de l'IA non configurée" }, 500, origin);
+    if (!env.ANTHROPIC_API_KEY && !env.GEMINI_API_KEY) {
+      return reply({ error: "L'IA n'est pas encore activée" }, 500, origin);
     }
 
     let prompt = "";
@@ -69,30 +104,10 @@ export default {
     if (!prompt) return reply({ error: "Demande vide" }, 400, origin);
     if (prompt.length > MAX_PROMPT) return reply({ error: "Demande trop longue" }, 400, origin);
 
-    try {
-      const r = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": env.ANTHROPIC_API_KEY,
-          "anthropic-version": "2023-06-01"
-        },
-        body: JSON.stringify({
-          model: MODEL,
-          max_tokens: MAX_TOKENS,
-          messages: [{ role: "user", content: prompt }]
-        })
-      });
-      const data = await r.json();
-      if (!r.ok) return reply({ error: "L'IA est indisponible pour le moment" }, 502, origin);
-      const text = (data.content || [])
-        .filter(function (b) { return b.type === "text"; })
-        .map(function (b) { return b.text; })
-        .join("\n");
-      if (!text) return reply({ error: "Réponse vide" }, 502, origin);
-      return reply({ text: text }, 200, origin);
-    } catch (e) {
-      return reply({ error: "Erreur de connexion à l'IA" }, 502, origin);
-    }
+    let text = "";
+    if (env.ANTHROPIC_API_KEY) text = await askA(env.ANTHROPIC_API_KEY, prompt);
+    if (!text && env.GEMINI_API_KEY) text = await askB(env.GEMINI_API_KEY, env.GEMINI_MODEL || MODEL_B_DEFAULT, prompt);
+    if (!text) return reply({ error: "L'IA est indisponible pour le moment" }, 502, origin);
+    return reply({ text: text }, 200, origin);
   }
 };
