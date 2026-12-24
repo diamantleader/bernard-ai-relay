@@ -8,7 +8,7 @@ const SUPA_KEY = "sb_publishable_BsvWBH7IMGGi22KDmAbdWw_Y3T63uOl"; // clé publi
 const MAX_PROMPT = 6000;
 const MAX_TOKENS = 4000;
 const MODEL_A = "claude-haiku-5-5";
-const MODELS_B = ["gemini-3.8-flash"]; // essayé après GEMINI_MODEL si celui-ci échoue
+const MODELS_B = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]; // essayés dans cet ordre, après GEMINI_MODEL s'il est défini
 
 const SYSTEM = "Tu es l'assistant IA de la plateforme Bernard SaaS AI. Réponds en français, avec des mots simples. " +
   "Ne cite pas spontanément le nom de ton modèle ni de ton fournisseur. Ne prétends jamais être un humain.";
@@ -93,7 +93,11 @@ async function askB(key, model, prompt, codes) {
       const t = readInteraction(await r.json());
       if (t) return t;
       codes.push("2-vide");
-    } else { codes.push("2-" + r.status); }
+    } else {
+      codes.push("2-" + r.status);
+      // surcharge ou quota : l'autre interface échouerait pareil, on passe au modèle suivant
+      if (r.status === 503 || r.status === 429 || r.status === 500) return "";
+    }
   } catch (e) { codes.push("2-net"); }
   // 2) ancienne interface (generateContent)
   try {
