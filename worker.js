@@ -10,8 +10,13 @@ const MAX_TOKENS = 4000;
 const MODEL_A = "claude-haiku-5-5";
 const MODELS_B = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]; // essayés dans cet ordre, après GEMINI_MODEL s'il est défini
 
-const SYSTEM = "Tu es l'assistant IA de la plateforme Bernard SaaS AI. Réponds en français, avec des mots simples. " +
-  "Ne cite pas spontanément le nom de ton modèle ni de ton fournisseur. Ne prétends jamais être un humain.";
+const SYSTEM = "Tu es l'assistant IA de la plateforme Bernard SaaS AI. Écris dans un français correct, naturel et précis : " +
+  "orthographe et grammaire irréprochables, vocabulaire courant du métier, aucun mot inventé. Relis-toi avant de répondre. " +
+  "Utilise des mots simples. Ne cite pas spontanément le nom de ton modèle ni de ton fournisseur. Ne prétends jamais être un humain.";
+
+const REVIEW = "Corrige uniquement l'orthographe, la grammaire, la ponctuation et les mots incorrects du texte ci-dessous. " +
+  "Ne change ni le sens, ni la structure, ni la mise en forme (titres, listes, gras, séparateurs). " +
+  "Renvoie uniquement le texte corrigé, sans commentaire.\n\n";
 
 function cors(origin) {
   return {
@@ -139,9 +144,11 @@ export default {
     }
 
     let prompt = "";
+    let wantReview = false;
     try {
       const body = await request.json();
       prompt = String(body.prompt || "").trim();
+      wantReview = body.review === true;
     } catch (e) {
       return reply({ error: "Demande illisible" }, 400, origin);
     }
@@ -150,18 +157,31 @@ export default {
 
     const codes = [];
     let text = "";
-    if (env.ANTHROPIC_API_KEY) text = await askA(env.ANTHROPIC_API_KEY, prompt, codes);
+    let who = null;
+    if (env.ANTHROPIC_API_KEY) {
+      text = await askA(env.ANTHROPIC_API_KEY, prompt, codes);
+      if (text) who = { a: true };
+    }
     if (!text && env.GEMINI_API_KEY) {
       const models = [];
       if (env.GEMINI_MODEL) models.push(env.GEMINI_MODEL);
       MODELS_B.forEach(function (m) { if (models.indexOf(m) < 0) models.push(m); });
       for (let i = 0; i < models.length && !text; i++) {
         text = await askB(env.GEMINI_API_KEY, models[i], prompt, codes);
+        if (text) who = { model: models[i] };
       }
     }
     if (!text) {
       const ref = codes.length ? " (réf. " + codes.join(" ") + ")" : "";
       return reply({ error: "L'IA est indisponible pour le moment" + ref }, 502, origin);
+    }
+    // relecture automatique (textes seulement) : on garde l'original si le résultat semble anormal
+    if (wantReview && who) {
+      const rp = REVIEW + text;
+      const fixed = who.a
+        ? await askA(env.ANTHROPIC_API_KEY, rp, [])
+        : await askB(env.GEMINI_API_KEY, who.model, rp, []);
+      if (fixed && fixed.length >= text.length * 0.6 && fixed.length <= text.length * 1.4) text = fixed;
     }
     return reply({ text: text }, 200, origin);
   }
